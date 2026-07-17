@@ -1,0 +1,6 @@
+_pychache__/
+*.pyc
+CLAUDE.md
+gsmini_pretrained_weights.pth
+.vscode/settings.json
+angled
