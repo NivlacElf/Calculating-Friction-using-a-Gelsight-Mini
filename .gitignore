@@ -1,6 +1,8 @@
-_pychache__/
+__pychache__/
 *.pyc
 CLAUDE.md
 gsmini_pretrained_weights.pth
 .vscode/settings.json
 angled
+bug_fix
+bug_fix_separate_trackers

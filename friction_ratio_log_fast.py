@@ -8,11 +8,19 @@ import py3DCal as p3d
 
 import shear_force as sf
 import normal_force_fast as nf
+from dot_tracking import DotTracker
 
 # ---------------------------------------------------------------------------
 # Identical to friction_ratio_log.py, but using normal_force_fast (downscaled
 # + channels_last TouchNet inference) instead of normal_force, for A/B timing
 # comparison. See normal_force_fast.py for what changed and why.
+#
+# Shear and normal force previously ran two separate dot detectors/trackers
+# on the same frame -- one for shear displacement, one that didn't exist at
+# all for normal force (it fed the raw, dotted frame straight into
+# TouchNet). Both now read from a single shared DotTracker (dot_tracking.py):
+# one optical-flow pass per frame instead of two, and the normal-force depth
+# reconstruction finally gets a dot-free input too.
 # ---------------------------------------------------------------------------
 
 # Folder where CSV logs and plots from this run are saved. Change this to
@@ -36,36 +44,33 @@ def main():
     except Exception:
         pass
 
-    detector = sf.make_blob_detector()
+    tracker = DotTracker()
     model = nf.load_model()
     print(f"Running normal-force inference on: {nf.DEVICE} (downscale={nf.DOWNSCALE})")
 
-    # --- Capture a reference (undeformed) frame and detect the dot grid ---
+    # --- Capture a reference (undeformed) frame, seed dot tracking, and
+    # build the dot-free blank tensor for depth reconstruction ---
     frame = gsmini.capture_image()
-    prev_gray = sf.to_gray(frame)
-    ref_pts = sf.detect_dots(prev_gray, detector)
-    blank_tensor = nf.frame_to_tensor(frame)
+    tracker.seed(frame)
+    cur, _origin = tracker.update(frame)
+    blank_tensor = nf.frame_to_tensor(tracker.remove_dots(frame))
 
-    if len(ref_pts) == 0:
-        print("No dots detected! Adjust BLOB_MIN_AREA / BLOB_MAX_AREA / BLOB_COLOR in shear_force.py.")
+    if len(cur) == 0:
+        print("No dots detected! Adjust BLOB_MIN_AREA / BLOB_MAX_AREA / BLOB_COLOR in dot_tracking.py.")
         return
 
-    print(f"Reference grid: {len(ref_pts)} dots detected.")
+    print(f"Reference grid: {len(cur)} dots detected.")
     print("Check the preview window: every detected dot should have a red circle.")
     print("If any dots are missing, close the window, tune BLOB_MIN_AREA /")
-    print("BLOB_MAX_AREA / BLOB_MIN_CIRCULARITY / BLOB_MIN_DIST_PX, and rerun.")
+    print("BLOB_MAX_AREA / BLOB_MIN_CIRCULARITY / BLOB_MIN_DIST_PX in dot_tracking.py, and rerun.")
     print("Press any key in the preview window to start the exercise.\n")
 
-    debug_frame = cv2.drawKeypoints(
-        frame, detector.detect(prev_gray), None, (0, 0, 255),
-        cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS,
-    )
+    debug_frame = frame.copy()
+    for x, y in cur:
+        cv2.circle(debug_frame, (int(x), int(y)), 4, (0, 0, 255), 1)
     cv2.imshow("Detected dots (press any key to start)", debug_frame)
     cv2.waitKey(0)
     cv2.destroyWindow("Detected dots (press any key to start)")
-
-    prev_pts = ref_pts.copy()    # positions in the previous frame (for KLT)
-    origin_pts = ref_pts.copy()  # rest positions (for total displacement)
 
     # --- Logged data for this exercise ---
     t_log = []
@@ -85,7 +90,7 @@ def main():
 
     h0, w0 = frame.shape[:2]
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW_NAME, int(w0 * DISPLAY_SCALE), int(h0 * DISPLAY_SCALE))
+    cv2.resizeWindow(WINDOW_NAME, int(w0 * 3 * DISPLAY_SCALE), int(h0 * DISPLAY_SCALE))
 
     prev_loop_t = time.time()  # for measuring per-iteration loop period below
 
@@ -95,14 +100,16 @@ def main():
         prev_loop_t = loop_t
 
         frame = gsmini.capture_image()
-        gray = sf.to_gray(frame)
+        tracker.update(frame)
 
         # --- Shear: mean dot displacement from rest positions ---
-        mag, mean_disp, cur, origin = sf.track_shear(prev_gray, gray, prev_pts, origin_pts)
+        mag, mean_disp, cur, _origin = tracker.shear()
         shear_force = mag * sf.FORCE_GAIN
 
-        # --- Normal: total deformed gel volume ---
-        depthmap = nf.compute_depthmap(model, frame, blank_tensor)
+        # --- Normal: total deformed gel volume, on the same frame with the
+        # tracked dots inpainted out before depth reconstruction ---
+        frame_clean = tracker.remove_dots(frame)
+        depthmap = nf.compute_depthmap(model, frame_clean, blank_tensor)
         volume = nf.total_deformed_volume_mm3(depthmap)
         normal_force = volume * nf.FORCE_GAIN
 
@@ -134,26 +141,37 @@ def main():
             end="",
         )
 
-        # --- Visualization: draw dots + displacement arrows ---
-        for (x, y), (ox, oy) in zip(cur.reshape(-1, 2), origin.reshape(-1, 2)):
-            cv2.circle(frame, (int(x), int(y)), 2, (0, 255, 0), -1)
-            cv2.arrowedLine(frame, (int(ox), int(oy)), (int(x), int(y)),
-                            (0, 0, 255), 1, tipLength=0.3)
+        # --- Visualization: 3 panels --
+        # 1) unchanged camera feed with tracked dots marked in green
+        # 2) camera feed with dots removed, no overlay
+        # 3) depthmap
+        raw_panel = frame.copy()
+        for x, y in cur:
+            cv2.circle(raw_panel, (int(x), int(y)), 2, (0, 255, 0), -1)
         banner = "RECORDING" if recording else "press 's' to start"
         banner_color = (0, 0, 255) if recording else (0, 255, 0)
-        cv2.putText(frame, banner, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+        cv2.putText(raw_panel, banner, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                     banner_color, 2)
 
         ratio_str_disp = f"{ratio:.2f}" if have_ratio else "---"
-        cv2.putText(frame, f"friction ratio: {ratio_str_disp}", (10, 45),
+        cv2.putText(raw_panel, f"friction ratio: {ratio_str_disp}", (10, 45),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
         if time.time() < align_flash_until:
-            cv2.putText(frame, "ALIGNED", (10, 70), cv2.FONT_HERSHEY_SIMPLEX,
+            cv2.putText(raw_panel, "ALIGNED", (10, 70), cv2.FONT_HERSHEY_SIMPLEX,
                         0.6, (0, 255, 0), 2)
 
+        clean_panel = frame_clean.copy()
+
+        depth_vis = cv2.normalize(depthmap, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        depth_vis = cv2.applyColorMap(depth_vis, cv2.COLORMAP_VIRIDIS)
+        depth_vis = cv2.resize(depth_vis, (raw_panel.shape[1], raw_panel.shape[0]))
+        cv2.putText(depth_vis, "depthmap", (10, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (0, 255, 255), 2)
+
+        combined = np.hstack([raw_panel, clean_panel, depth_vis])
         display_frame = cv2.resize(
-            frame, None, fx=DISPLAY_SCALE, fy=DISPLAY_SCALE,
+            combined, None, fx=DISPLAY_SCALE, fy=DISPLAY_SCALE,
             interpolation=cv2.INTER_LINEAR,
         )
         cv2.imshow(WINDOW_NAME, display_frame)
@@ -192,11 +210,6 @@ def main():
             # print its code so it's obvious what the window is actually
             # receiving (helps diagnose focus/layout issues).
             print(f"\n(debug) unrecognized key code: {key} ({key_char!r})")
-
-        # Advance: current becomes previous for next iteration
-        prev_gray = gray
-        prev_pts = cur.reshape(-1, 1, 2)
-        origin_pts = origin.reshape(-1, 1, 2)
 
     cv2.destroyAllWindows()
     gsmini.disconnect()
